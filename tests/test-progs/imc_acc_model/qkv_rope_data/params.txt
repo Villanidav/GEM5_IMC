@@ -1,0 +1,2 @@
+mult q=3346 k=3839 v=3625 shift=20
+rope: head 64, half 32, base 10000.0, Q14, positions 177..226

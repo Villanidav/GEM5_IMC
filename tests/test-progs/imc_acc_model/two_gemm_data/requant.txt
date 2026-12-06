@@ -1,0 +1,2 @@
+layer1 mult=10073 shift=20 max|acc|=13221
+layer2 mult=54333 shift=20 max|acc|=2451

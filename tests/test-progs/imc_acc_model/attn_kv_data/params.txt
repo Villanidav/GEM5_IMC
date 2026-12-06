@@ -1,0 +1,5 @@
+mult k=3484 v=3660 att=1103314 shift=20; softmax shift=28, c_row 13422..19998
+blocks: 5 x 227 x 64 (prefix 177, action 50); attention head: KV head 0, mask self
+row sums 133..1657
+reciprocal max relative error: 8.727e-05 (all sums 127..28829), 6.390e-05 (this test)
+ATT vs float reference: max 6.20 LSB

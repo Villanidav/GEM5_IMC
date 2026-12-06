@@ -38,6 +38,7 @@ namespace gem5
         int regActiveCols;      // number of columns filled in the IMC(number of outputs/filters)
         int regActiveRows;      // number of rows filled in the IMC(number of inputs)
         int currentComputeBank; // which bank of weighs is currently used
+        std::vector<int> bankBits; // weight bits of what each bank holds (set by setWeights)
 
         // --- 2. Data Buffers ---
         std::vector<uint8_t> inputBuffer;
@@ -73,12 +74,25 @@ namespace gem5
         int getDo() const { return Do_dim; }
         int getM() const { return M; }
         int getNumMacros() const { return numMacros; }
+        int getNumWeightBanks() const { return numWeightBanks; }
 
         // 1. Write Inputs (Standard broadcast)
         void setInputs(const std::vector<uint8_t> &in);
 
         // 2. Write Weights (To a specific background bank)
-        void setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols);
+        //    wbits:  0 = the configured bw, or 4 / 8 for this load
+        //    layout: 0 = column-major (a column's weights are contiguous bytes),
+        //            1 = row-major (a row's weights, one per column, are contiguous; 8-bit only)
+        //            2 = stacked K^T (8-bit only): `in` is token-major K, tileRows bytes per key;
+        //                key s goes to column s % activeCols, rows (s / activeCols) * stackStride
+        //                + 0..tileRows-1.
+        //    rowStart: first virtual row written (every layout); layout 1 with tileRows > 0
+        //              stacks its rows: row r -> rowStart + (r / tileRows) * stackStride + r % tileRows
+        //    noClear:  false = zero every row of the active columns first (rows not written
+        //              read as 0); true = keep them (a tile built from several loads)
+        void setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols,
+                        int wbits = 0, int layout = 0, int tileRows = 0, int stackStride = 0,
+                        int rowStart = 0, bool noClear = false);
 
         // 3. Configure Gating (The "Shape" of the computation)
         void setActiveDimensions(int activeCols, int activeRows);

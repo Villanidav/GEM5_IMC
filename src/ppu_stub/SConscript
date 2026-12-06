@@ -1,0 +1,6 @@
+# PPU stub: post-processing unit (requant / requant + SiLU), modeled on IMC_DMA_Engine.
+Import('*')
+
+SimObject('PPUStub.py', sim_objects=['PPUStub'])
+Source('ppu_stub.cc')
+DebugFlag('PPUStub', 'PPU stub: commands, DMA and completion')

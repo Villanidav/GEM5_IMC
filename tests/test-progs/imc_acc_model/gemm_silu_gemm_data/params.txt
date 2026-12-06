@@ -1,0 +1,3 @@
+layer1 mult=9609 shift=20
+layer2 mult=63323 shift=20
+silu: int8 -> int8 at scale 2^-4, table index q + 128

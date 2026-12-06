@@ -1,0 +1,4 @@
+layer1 mult=9609 shift=20
+layer2 mult=42833 shift=20
+rope: head dim 16, half 8, base 10000.0, Q14, 50 positions
+softmax: exp_lut[k] = floor(255*exp(-k/16)+0.5)

@@ -30,6 +30,7 @@ namespace gem5
         regActiveCols = numMacros * Do_dim; // Default to Max
         regActiveRows = Di * M;             // Default to Max
         currentComputeBank = 0;             // Default to Bank 0
+        bankBits.assign(numWeightBanks, Bw); // until a load says otherwise
     }
 
     DigitalIMCCore::IMCStats::IMCStats(statistics::Group *parent)
@@ -72,10 +73,13 @@ namespace gem5
         currentComputeBank = bankID;
     }
 
-    void DigitalIMCCore::setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols)
+    void DigitalIMCCore::setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols,
+                                    int wbits, int layout, int tileRows, int stackStride,
+                                    int rowStart, bool noClear)
     {
-        DPRINTF(IMCAcc, "setWeights: Bank=%d, ActiveCols=%d, Bytes=%d\n",
-                bankID, activeCols, in.size());
+        DPRINTF(IMCAcc, "setWeights: Bank=%d, ActiveCols=%d, Bytes=%d, Bits=%d, Layout=%d, "
+                "RowStart=%d, NoClear=%d\n",
+                bankID, activeCols, in.size(), wbits, layout, rowStart, noClear);
 
         if (bankID >= numWeightBanks)
             panic("Invalid Bank ID!");
@@ -89,8 +93,90 @@ namespace gem5
         if (activeCols <= 0 || in.empty())
             return;
 
-        // 3. Determine if we are in 4-bit mode based on Config
-        bool is4BitMode = (Bw == 4);
+        // 3. Weight format of this load (0 = the configured bw)
+        const int bits = wbits ? wbits : Bw;
+        if (bits != 4 && bits != 8)
+            panic("DigitalIMCCore: weight bits must be 4 or 8 (got %d)", bits);
+        if (activeCols > Do_dim * numMacros)
+            panic("DigitalIMCCore: %d active columns, the array has %d", activeCols, Do_dim * numMacros);
+        bankBits[bankID] = bits;   // the compute decodes this bank with these bits
+        if (rowStart < 0 || (size_t)rowStart >= hwStride)
+            panic("DigitalIMCCore: weight row start %d outside the array's %d rows",
+                  rowStart, hwStride);
+
+        // Clear: unless noClear, every row of the active columns is zeroed first, so the rows
+        // this load does not write read as 0. A tile built from several loads: the first one
+        // clears, the others use noClear (W_NO_CLEAR = 1).
+        if (!noClear)
+            for (int col = 0; col < activeCols; ++col)
+                std::fill(weightBuffer.begin() + bankOffset + col * hwStride,
+                          weightBuffer.begin() + bankOffset + (col + 1) * hwStride, 0);
+
+        if (layout == 2)
+        {
+            // --- STACKED K^T (8-bit): tile k = keys k*activeCols .. k*activeCols + activeCols-1,
+            // at rows rowStart + k*stackStride .. + tileRows-1 (macro row k). In sum-5 mode the
+            // input selects the tile: only its rows carry non-zero inputs. ---
+            if (bits != 8)
+                panic("DigitalIMCCore: stacked K^T layout is supported for 8-bit only");
+            if (tileRows <= 0 || stackStride < tileRows)
+                panic("DigitalIMCCore: stacked K^T needs 0 < tile rows (%d) <= stack stride (%d)",
+                      tileRows, stackStride);
+            if (in.size() % tileRows != 0)
+                panic("DigitalIMCCore: %d bytes is not a whole number of %d-byte keys",
+                      in.size(), tileRows);
+            const size_t keys = in.size() / tileRows;
+            const size_t tiles = (keys + activeCols - 1) / activeCols;
+            if (rowStart + (tiles - 1) * stackStride + tileRows > hwStride)
+                panic("DigitalIMCCore: %d tiles x %d rows from row %d exceed the array's %d rows",
+                      tiles, stackStride, rowStart, hwStride);
+            for (size_t s = 0; s < keys; ++s)
+            {
+                const size_t dest = bankOffset + (s % activeCols) * hwStride + rowStart +
+                                    (s / activeCols) * stackStride;
+                for (int d = 0; d < tileRows; ++d)
+                    weightBuffer[dest + d] = in[s * tileRows + d];
+            }
+            return;
+        }
+        if (layout == 1)
+        {
+            // --- ROW-MAJOR (8-bit): row r = bytes [r*activeCols, (r+1)*activeCols), one per column,
+            // written to virtual row rowStart + r; with tileRows > 0 the rows are stacked tiles:
+            // row r -> rowStart + (r / tileRows) * stackStride + r % tileRows (macro row r / tileRows).
+            if (bits != 8)
+                panic("DigitalIMCCore: row-major weight layout is supported for 8-bit only");
+            if (in.size() % activeCols != 0)
+                panic("DigitalIMCCore: %d bytes is not a whole number of %d-column rows",
+                      in.size(), activeCols);
+            if (tileRows > 0 && stackStride < tileRows)
+                panic("DigitalIMCCore: stacked rows need tile rows (%d) <= stack stride (%d)",
+                      tileRows, stackStride);
+            const size_t rows = in.size() / activeCols;
+            for (size_t r = 0; r < rows; ++r)
+            {
+                const size_t vr = tileRows > 0
+                    ? rowStart + (r / tileRows) * stackStride + r % tileRows
+                    : rowStart + r;
+                if (vr >= hwStride)
+                    panic("DigitalIMCCore: row %d goes to virtual row %d, the array has %d",
+                          r, vr, hwStride);
+                for (int col = 0; col < activeCols; ++col)
+                    weightBuffer[bankOffset + col * hwStride + vr] = in[r * activeCols + col];
+            }
+            return;
+        }
+        if (layout != 0)
+            panic("DigitalIMCCore: weight layout must be 0 (column-major), 1 (row-major) "
+                  "or 2 (stacked K^T)");
+        if (in.size() % activeCols != 0)
+            panic("DigitalIMCCore: %d bytes is not a whole number of %d columns", in.size(), activeCols);
+        if (rowStart + (in.size() / activeCols) * (bits == 4 ? 2 : 1) > hwStride)
+            panic("DigitalIMCCore: column from row %d longer than the array's %d rows",
+                  rowStart, hwStride);
+
+        // --- COLUMN-MAJOR (Jreige's layout) ---
+        bool is4BitMode = (bits == 4);
 
         if (is4BitMode)
         {
@@ -103,8 +189,8 @@ namespace gem5
             for (int col = 0; col < activeCols; ++col)
             {
                 // Destination: Where this column starts in the sparse array
-                // e.g. Col 0 @ 0, Col 1 @ 144...
-                size_t destIdx = bankOffset + (col * hwStride);
+                // e.g. Col 0 @ 0, Col 1 @ 144... (+ the load's first row)
+                size_t destIdx = bankOffset + (col * hwStride) + rowStart;
 
                 // Source: Where this column starts in the packed input vector
                 size_t srcIdx = col * bytesPerCol;
@@ -131,8 +217,8 @@ namespace gem5
 
             for (int col = 0; col < activeCols; ++col)
             {
-                // Destination: Sparse Stride (e.g. 144)
-                size_t destIdx = bankOffset + (col * hwStride);
+                // Destination: Sparse Stride (e.g. 144) (+ the load's first row)
+                size_t destIdx = bankOffset + (col * hwStride) + rowStart;
 
                 // Source: Contiguous (Packed)
                 size_t srcIdx = col * rowsPerCol;
@@ -306,7 +392,7 @@ namespace gem5
 
                             // 1. Decode Input (Activations)
                             int32_t val_a = decodeValue(raw_a, Bi, inputSigned);
-                            int32_t val_b = decodeValue(raw_b, Bw, weightSigned);
+                            int32_t val_b = decodeValue(raw_b, bankBits[currentComputeBank], weightSigned);
                             // 2. Multiply and Accumulate
                             //    C++ handles the "Signed * Unsigned" automatically
                             //    because both are now safe int32_t containers.

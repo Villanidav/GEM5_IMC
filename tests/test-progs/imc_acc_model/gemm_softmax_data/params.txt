@@ -1,0 +1,2 @@
+requant mult=9609 shift=20
+softmax per tile of 16 outputs: z = Y / 2^4, P = floor(255*exp(z-zmax)+0.5)
