@@ -27,11 +27,24 @@ namespace gem5
           computeEvent([this]
                        { computeDone(); }, name()),
           dmaWriteEvent([this]
-                        { dmaWriteDone(); }, name())
+                        { dmaWriteDone(); }, name()),
+          actBuf(p.act_buf_size, 0),
+          actOffset(0),
+          actTransferEvent([this]
+                           { actTransferDone(); }, name()),
+          actStats(this)
     {
         // Allocate internal buffer (64KB)
         bufferSize = 65536;
         buffer = new uint8_t[bufferSize];
+    }
+
+    IMC_DMA_Engine::ActStats::ActStats(statistics::Group *parent)
+        : statistics::Group(parent, "act_buf"),
+          loadBytes(this, "load_bytes", "Bytes loaded memory -> activation buffer (CMD 4)"),
+          storeBytes(this, "store_bytes", "Bytes stored activation buffer -> memory (CMD 5)"),
+          highWater(this, "high_water", "Highest activation buffer byte written + 1")
+    {
     }
 
     IMC_DMA_Engine::~IMC_DMA_Engine()
@@ -102,6 +115,9 @@ namespace gem5
         case 0x40:
             activeRows = (int)data;
             break;
+        case 0x68:
+            actOffset = data;
+            break;
         case 0x20: // COMMAND REGISTER
             if (!busy)
             {
@@ -117,6 +133,21 @@ namespace gem5
                 {
                     // CMD 2: COMPUTE (Read from srcAddr)
                     dmaPort.dmaAction(MemCmd::ReadReq, srcAddr, transferSize, &dmaReadEvent, buffer, 0);
+                }
+                else if (data == 4)
+                {
+                    // CMD 4: ACT LOAD (srcAddr -> activation buffer at actOffset)
+                    checkActRange(actOffset, transferSize);
+                    markWritten(actOffset, transferSize);
+                    dmaPort.dmaAction(MemCmd::ReadReq, srcAddr, transferSize, &actTransferEvent,
+                                      actBuf.data() + actOffset, 0);
+                }
+                else if (data == 5)
+                {
+                    // CMD 5: ACT STORE (activation buffer at actOffset -> dstAddr)
+                    checkActRange(actOffset, transferSize);
+                    dmaPort.dmaAction(MemCmd::WriteReq, dstAddr, transferSize, &actTransferEvent,
+                                      actBuf.data() + actOffset, 0);
                 }
             }
             break;
@@ -193,6 +224,39 @@ namespace gem5
     {
         // Write complete. Accelerator is now Idle.
         busy = false;
+    }
+
+    // =============================================================================
+    //                            ACTIVATION BUFFER
+    // =============================================================================
+
+    void
+    IMC_DMA_Engine::actTransferDone()
+    {
+        if (lastCommand == 4)
+            actStats.loadBytes += transferSize;
+        else if ( lastCommand == 5 )
+            actStats.storeBytes += transferSize;
+        else
+            panic("IMC_DMA_Engine: actTransferDone called with invalid lastCommand %d", lastCommand);
+        busy = false;
+    }
+
+    void
+    IMC_DMA_Engine::checkActRange(Addr off, uint64_t bytes) const
+    {
+        if (off + bytes > actBuf.size())
+            panic("IMC_DMA_Engine: activation buffer access [%#x, %#x) outside its %d bytes",
+                  off, off + bytes, actBuf.size());
+    }
+
+    //used for profiling purposes just to know if everything is working as intended
+    // without any overflow or out of bounds access
+    void
+    IMC_DMA_Engine::markWritten(Addr off, uint64_t bytes)
+    {
+        if (off + bytes > actStats.highWater.value())
+            actStats.highWater = off + bytes;
     }
 
 } // namespace gem5

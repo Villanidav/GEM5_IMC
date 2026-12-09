@@ -1,6 +1,7 @@
 #ifndef __IMC_ACC_MODEL_IMC_DMA_ENGINE_HH__
 #define __IMC_ACC_MODEL_IMC_DMA_ENGINE_HH__
 
+#include "base/statistics.hh"
 #include "dev/dma_device.hh"
 #include "params/IMC_DMA_Engine.hh"
 #include "imc_acc_model/digital_imc_core.hh"
@@ -43,6 +44,24 @@ namespace gem5
 
         void dmaWriteDone();
         EventFunctionWrapper dmaWriteEvent;
+
+        // --- Activation Buffer ---
+        std::vector<uint8_t> actBuf;
+        Addr actOffset; // buffer offset of CMD 4 / CMD 5
+
+        void checkActRange(Addr off, uint64_t bytes) const;
+        void markWritten(Addr off, uint64_t bytes); // updates the high-water mark
+
+        void actTransferDone(); // CMD 4 / CMD 5 finished
+        EventFunctionWrapper actTransferEvent;
+
+        struct ActStats : public statistics::Group
+        {
+            ActStats(statistics::Group *parent);
+            statistics::Scalar loadBytes;  // memory -> buffer (CMD 4)
+            statistics::Scalar storeBytes; // buffer -> memory (CMD 5)
+            statistics::Scalar highWater;  // highest buffer byte written + 1
+        } actStats;
 
     public:
         // This typedef is required for the Params to work correctly
