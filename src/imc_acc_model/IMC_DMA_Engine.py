@@ -15,6 +15,8 @@ class IMC_DMA_Engine(DmaDevice):
 
     # Rows of one physical macro: with W_ROWS_PER_MACRO, a row-major load puts one tile per macro
     macro_rows = Param.Unsigned(144, "Input rows of one physical macro (Mori: 144)")
+    # tiles of K^T from the activation buffer are written row by row through a transpose buffer
+    transpose_fill_cycles = Param.Unsigned(16, "Transpose buffer fill latency (IMC cycles)")
 
     pio_addr = Param.Addr("Device Address")
     pio_latency = Param.Latency("10ns", "Programmed IO latency")

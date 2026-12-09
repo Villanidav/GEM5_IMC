@@ -37,7 +37,11 @@ namespace gem5
           actTransferEvent([this]
                            { actTransferDone(); }, name()),
           actStats(this),
-          macroRows(p.macro_rows)
+          macroRows(p.macro_rows),
+          transposeFillCycles(p.transpose_fill_cycles),
+          wgtLoadEvent([this]
+                       { busy = false; }, name()),
+          transposeStats(this)
     {
         // Allocate internal buffer (64KB)
         bufferSize = 65536;
@@ -51,6 +55,13 @@ namespace gem5
           highWater(this, "high_water", "Highest activation buffer byte written + 1"),
           weightReadBytes(this, "weight_read_bytes",
                           "Bytes read activation buffer -> weight array (CMD 1)")
+    {
+    }
+
+    IMC_DMA_Engine::TransposeStats::TransposeStats(statistics::Group *parent)
+        : statistics::Group(parent, "transpose"),
+          tiles(this, "tiles", "Weight tiles loaded through the transpose buffer"),
+          bytes(this, "bytes", "Bytes loaded through the transpose buffer")
     {
     }
 
@@ -154,16 +165,32 @@ namespace gem5
                 {
                     // CMD 1: LOAD WEIGHTS (Read from weightAddr)
                     // W_SRC_SEL = 1: weightAddr is an activation buffer offset (local read, no DMA)
+                    // Done when both the data and the row writes are: max(read, writeCycles)
+                    uint64_t rowWrites = writeCycles();
                     if (wSrcSel)
                     {
                         checkActRange(weightAddr, transferSize);
                         std::copy(actBuf.begin() + weightAddr,
                                   actBuf.begin() + weightAddr + transferSize, buffer);
                         actStats.weightReadBytes += transferSize;
-                        schedule(dmaReadEvent, clockEdge(actAccessCycles(transferSize)));
+
+                        uint64_t cycles = std::max<uint64_t>(actAccessCycles(transferSize), rowWrites);
+                        // wLayout = 0: column-major tile so goes through the transpose buffer
+                        if (wLayout == 0)
+                        {
+                            // A column-major tile (e.g. token-major K) goes through the transpose buffer
+                            cycles += transposeFillCycles;
+                            transposeStats.tiles++;
+                            transposeStats.bytes += transferSize;
+                        }
+                        schedule(dmaReadEvent, clockEdge(Cycles(cycles)));
                     }
                     else
+                    {
+                        // The rows are written while the data arrives
+                        wgtWriteEnd = clockEdge(Cycles(rowWrites));
                         dmaPort.dmaAction(MemCmd::ReadReq, weightAddr, transferSize, &dmaReadEvent, buffer, 0);
+                    }
                 }
                 else if (data == 2)
                 {
@@ -207,7 +234,11 @@ namespace gem5
             // Pass the bankID to the Core
             core->setWeights(dataVec, bankID, activeCols, wBits, wLayout, wRowStart,
                              wRowsPerMacro, macroRows, wNoClear);
-            busy = false;
+            // Memory load: wait for the row writes if they end after the data
+            if (curTick() < wgtWriteEnd)
+                schedule(wgtLoadEvent, wgtWriteEnd);
+            else
+                busy = false;
         }
         else if (lastCommand == 2)
         {
@@ -225,6 +256,33 @@ namespace gem5
             Cycles latency = core->getLatencyCycles();
             schedule(computeEvent, clockEdge(latency));
         }
+    }
+
+    // cost model function for the number of cycles it takes to write the weights to the cim
+    // cycles will be  max ( number of cycles it takes to write the rows to the macros , 
+    //                       number of cycles it takes to read the weights from memory )
+    uint64_t
+    IMC_DMA_Engine::writeCycles() const
+    {
+        // Rows written in each column (4-bit: two weights per byte)
+        if (activeCols <= 0)
+            return 0;
+        int bits = wBits ? wBits : core->getBw();
+        uint64_t rows = transferSize / activeCols * (bits == 4 ? 2 : 1);
+
+        // Rows spread over the macros: rowsPerMacro on each
+        if (wRowsPerMacro > 0)
+            return std::min<uint64_t>(rows, wRowsPerMacro);
+
+        // Contiguous rows [rowStart, rowStart + rows): the macro holding the most of them
+        uint64_t start = wRowStart, end = wRowStart + rows, busiest = 0;
+        for (uint64_t m = start / macroRows; m * macroRows < end; ++m)
+        {
+            uint64_t lo = std::max<uint64_t>(start, m * macroRows);
+            uint64_t hi = std::min<uint64_t>(end, (m + 1) * macroRows);
+            busiest = std::max(busiest, hi - lo);
+        }
+        return busiest;
     }
 
     void

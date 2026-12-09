@@ -75,6 +75,19 @@ namespace gem5
         int wRowsPerMacro = 0;
         bool wNoClear = false;
 
+        // --- CMD 1 Timing: each macro writes one row per cycle, all macros in parallel ---
+        const unsigned transposeFillCycles;
+        Tick wgtWriteEnd = 0;         // memory loads: when the row writes end
+        uint64_t writeCycles() const; // row writes of the busiest macro
+        EventFunctionWrapper wgtLoadEvent;
+
+        struct TransposeStats : public statistics::Group
+        {
+            TransposeStats(statistics::Group *parent);
+            statistics::Scalar tiles; // tiles loaded through the transpose buffer
+            statistics::Scalar bytes;
+        } transposeStats;
+
     public:
         // This typedef is required for the Params to work correctly
         typedef IMC_DMA_EngineParams Params;
