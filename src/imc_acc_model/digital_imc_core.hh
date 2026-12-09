@@ -38,6 +38,7 @@ namespace gem5
         int regActiveCols;      // number of columns filled in the IMC(number of outputs/filters)
         int regActiveRows;      // number of rows filled in the IMC(number of inputs)
         int currentComputeBank; // which bank of weighs is currently used
+        std::vector<int> bankBits; // weight bits (W4 or W8) of what each bank holds
 
         // --- 2. Data Buffers ---
         std::vector<uint8_t> inputBuffer;
@@ -78,7 +79,13 @@ namespace gem5
         void setInputs(const std::vector<uint8_t> &in);
 
         // 2. Write Weights (To a specific background bank)
-        void setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols);
+        //    wbits: 4 or 8 (0 = bw); layout: 0 = column-major, 1 = row-major (8-bit only)
+        //    rowStart: first row written; rowsPerMacro: row-major rows written on each macro
+        //    of macroRows rows (0 = all rows one after the other)
+        //    noClear: keep the rows this load does not write
+        void setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols,
+                        int wbits = 0, int layout = 0, int rowStart = 0, int rowsPerMacro = 0,
+                        int macroRows = 0, bool noClear = false);
 
         // 3. Configure Gating (The "Shape" of the computation)
         void setActiveDimensions(int activeCols, int activeRows);

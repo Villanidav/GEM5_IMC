@@ -30,6 +30,7 @@ namespace gem5
         regActiveCols = numMacros * Do_dim; // Default to Max
         regActiveRows = Di * M;             // Default to Max
         currentComputeBank = 0;             // Default to Bank 0
+        bankBits.assign(numWeightBanks, Bw);
     }
 
     DigitalIMCCore::IMCStats::IMCStats(statistics::Group *parent)
@@ -72,10 +73,12 @@ namespace gem5
         currentComputeBank = bankID;
     }
 
-    void DigitalIMCCore::setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols)
+    void DigitalIMCCore::setWeights(const std::vector<uint8_t> &in, int bankID, int activeCols,
+                                    int wbits, int layout, int rowStart, int rowsPerMacro,
+                                    int macroRows, bool noClear)
     {
-        DPRINTF(IMCAcc, "setWeights: Bank=%d, ActiveCols=%d, Bytes=%d\n",
-                bankID, activeCols, in.size());
+        DPRINTF(IMCAcc, "setWeights: Bank=%d, ActiveCols=%d, Bytes=%d, Bits=%d, Layout=%d, "
+                "RowStart=%d\n", bankID, activeCols, in.size(), wbits, layout, rowStart);
 
         if (bankID >= numWeightBanks)
             panic("Invalid Bank ID!");
@@ -89,8 +92,49 @@ namespace gem5
         if (activeCols <= 0 || in.empty())
             return;
 
-        // 3. Determine if we are in 4-bit mode based on Config
-        bool is4BitMode = (Bw == 4);
+        // 3. Weight bits of this load (0 = the configured bw), used by the compute on this bank
+        int bits = wbits ? wbits : Bw;
+        if (bits != 4 && bits != 8)
+            panic("DigitalIMCCore: weight bits must be 4 or 8 (got %d)", bits);
+        bankBits[bankID] = bits;
+
+        // 4. Clear the active columns, so the rows this load does not write read as 0.
+        //    A tile built from several loads sets noClear on all but the first one.
+        if (!noClear)
+            for (int col = 0; col < activeCols; ++col)
+                std::fill(weightBuffer.begin() + bankOffset + col * hwStride,
+                          weightBuffer.begin() + bankOffset + (col + 1) * hwStride, 0);
+
+        if (layout == 1)
+        {
+            // --- ROW-MAJOR (8-bit): input row r holds one weight per column ---
+            // With rowsPerMacro > 0, the rows are spread over the macros:
+            // row r goes to macro r / rowsPerMacro, at row r % rowsPerMacro.
+            if (bits != 8)
+                panic("DigitalIMCCore: row-major weights must be 8-bit");
+
+            size_t rows = in.size() / activeCols;
+            for (size_t r = 0; r < rows; ++r)
+            {
+                size_t row = rowStart + r;
+                if (rowsPerMacro > 0)
+                    row = rowStart + (r / rowsPerMacro) * macroRows + r % rowsPerMacro;
+                if (row >= hwStride)
+                    panic("DigitalIMCCore: weight row %d outside the array (%d rows)",
+                          row, hwStride);
+
+                for (int col = 0; col < activeCols; ++col)
+                    weightBuffer[bankOffset + col * hwStride + row] = in[r * activeCols + col];
+            }
+            return;
+        }
+
+        // --- COLUMN-MAJOR: each column's weights are contiguous ---
+        bool is4BitMode = (bits == 4);
+        size_t rowsPerLoad = in.size() / activeCols * (is4BitMode ? 2 : 1);
+        if (rowStart + rowsPerLoad > hwStride)
+            panic("DigitalIMCCore: %d rows from row %d outside the array (%d rows)",
+                  rowsPerLoad, rowStart, hwStride);
 
         if (is4BitMode)
         {
@@ -104,7 +148,7 @@ namespace gem5
             {
                 // Destination: Where this column starts in the sparse array
                 // e.g. Col 0 @ 0, Col 1 @ 144...
-                size_t destIdx = bankOffset + (col * hwStride);
+                size_t destIdx = bankOffset + (col * hwStride) + rowStart;
 
                 // Source: Where this column starts in the packed input vector
                 size_t srcIdx = col * bytesPerCol;
@@ -132,7 +176,7 @@ namespace gem5
             for (int col = 0; col < activeCols; ++col)
             {
                 // Destination: Sparse Stride (e.g. 144)
-                size_t destIdx = bankOffset + (col * hwStride);
+                size_t destIdx = bankOffset + (col * hwStride) + rowStart;
 
                 // Source: Contiguous (Packed)
                 size_t srcIdx = col * rowsPerCol;
@@ -306,7 +350,8 @@ namespace gem5
 
                             // 1. Decode Input (Activations)
                             int32_t val_a = decodeValue(raw_a, Bi, inputSigned);
-                            int32_t val_b = decodeValue(raw_b, Bw, weightSigned);
+                            int32_t val_b = decodeValue(raw_b, bankBits[currentComputeBank],
+                                                        weightSigned);
                             // 2. Multiply and Accumulate
                             //    C++ handles the "Signed * Unsigned" automatically
                             //    because both are now safe int32_t containers.
