@@ -11,6 +11,10 @@ class IMC_DMA_Engine(DmaDevice):
 
     #  buffer to avoid saving in dram values that will be used internally (filled / emptied by CMD 4 / CMD 5)
     act_buf_size = Param.MemorySize("144KiB", "Activation buffer size")
+    act_buf_bytes_per_cycle = Param.Unsigned(128, "Activation buffer bytes read per IMC cycle")
+
+    # Rows of one physical macro: with W_ROWS_PER_MACRO, a row-major load puts one tile per macro
+    macro_rows = Param.Unsigned(144, "Input rows of one physical macro (Mori: 144)")
 
     pio_addr = Param.Addr("Device Address")
     pio_latency = Param.Latency("10ns", "Programmed IO latency")

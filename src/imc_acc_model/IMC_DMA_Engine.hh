@@ -48,7 +48,9 @@ namespace gem5
         // --- Activation Buffer ---
         std::vector<uint8_t> actBuf;
         Addr actOffset; // buffer offset of CMD 4 / CMD 5
+        const unsigned actBytesPerCycle;
 
+        Cycles actAccessCycles(uint64_t bytes) const; // local access: 1 + ceil(bytes / width)
         void checkActRange(Addr off, uint64_t bytes) const;
         void markWritten(Addr off, uint64_t bytes); // updates the high-water mark
 
@@ -61,7 +63,17 @@ namespace gem5
             statistics::Scalar loadBytes;  // memory -> buffer (CMD 4)
             statistics::Scalar storeBytes; // buffer -> memory (CMD 5)
             statistics::Scalar highWater;  // highest buffer byte written + 1
+            statistics::Scalar weightReadBytes; // buffer -> weight array (CMD 1)
         } actStats;
+
+        // --- CMD 1 Weight Format (see DigitalIMCCore::setWeights) ---
+        const unsigned macroRows;
+        bool wSrcSel = false;  // 0 = weightAddr is a memory address, 1 = a buffer offset
+        int wBits = 0;
+        int wLayout = 0;
+        int wRowStart = 0;
+        int wRowsPerMacro = 0;
+        bool wNoClear = false;
 
     public:
         // This typedef is required for the Params to work correctly

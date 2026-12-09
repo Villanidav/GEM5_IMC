@@ -4,6 +4,9 @@
  */
 
 #include "imc_acc_model/IMC_DMA_Engine.hh"
+
+#include <algorithm>
+
 #include "mem/packet.hh"
 #include "mem/packet_access.hh"
 #include "sim/system.hh"
@@ -30,9 +33,11 @@ namespace gem5
                         { dmaWriteDone(); }, name()),
           actBuf(p.act_buf_size, 0),
           actOffset(0),
+          actBytesPerCycle(p.act_buf_bytes_per_cycle),
           actTransferEvent([this]
                            { actTransferDone(); }, name()),
-          actStats(this)
+          actStats(this),
+          macroRows(p.macro_rows)
     {
         // Allocate internal buffer (64KB)
         bufferSize = 65536;
@@ -43,7 +48,9 @@ namespace gem5
         : statistics::Group(parent, "act_buf"),
           loadBytes(this, "load_bytes", "Bytes loaded memory -> activation buffer (CMD 4)"),
           storeBytes(this, "store_bytes", "Bytes stored activation buffer -> memory (CMD 5)"),
-          highWater(this, "high_water", "Highest activation buffer byte written + 1")
+          highWater(this, "high_water", "Highest activation buffer byte written + 1"),
+          weightReadBytes(this, "weight_read_bytes",
+                          "Bytes read activation buffer -> weight array (CMD 1)")
     {
     }
 
@@ -118,6 +125,25 @@ namespace gem5
         case 0x68:
             actOffset = data;
             break;
+            // CMD 1 weight format
+        case 0x70:
+            wSrcSel = (data != 0); //weights from buffer(1) or dram(0)
+            break;
+        case 0x78:
+            wBits = (int)data;
+            break;
+        case 0x80:
+            wLayout = (int)data;
+            break;
+        case 0x88:
+            wRowStart = (int)data;
+            break;
+        case 0x90:
+            wRowsPerMacro = (int)data;
+            break;
+        case 0x98:
+            wNoClear = (data != 0);
+            break;
         case 0x20: // COMMAND REGISTER
             if (!busy)
             {
@@ -127,7 +153,17 @@ namespace gem5
                 if (data == 1)
                 {
                     // CMD 1: LOAD WEIGHTS (Read from weightAddr)
-                    dmaPort.dmaAction(MemCmd::ReadReq, weightAddr, transferSize, &dmaReadEvent, buffer, 0);
+                    // W_SRC_SEL = 1: weightAddr is an activation buffer offset (local read, no DMA)
+                    if (wSrcSel)
+                    {
+                        checkActRange(weightAddr, transferSize);
+                        std::copy(actBuf.begin() + weightAddr,
+                                  actBuf.begin() + weightAddr + transferSize, buffer);
+                        actStats.weightReadBytes += transferSize;
+                        schedule(dmaReadEvent, clockEdge(actAccessCycles(transferSize)));
+                    }
+                    else
+                        dmaPort.dmaAction(MemCmd::ReadReq, weightAddr, transferSize, &dmaReadEvent, buffer, 0);
                 }
                 else if (data == 2)
                 {
@@ -169,7 +205,8 @@ namespace gem5
         {
             // --- WEIGHT LOADING MODE ---
             // Pass the bankID to the Core
-            core->setWeights(dataVec, bankID, activeCols);
+            core->setWeights(dataVec, bankID, activeCols, wBits, wLayout, wRowStart,
+                             wRowsPerMacro, macroRows, wNoClear);
             busy = false;
         }
         else if (lastCommand == 2)
@@ -240,6 +277,13 @@ namespace gem5
         else
             panic("IMC_DMA_Engine: actTransferDone called with invalid lastCommand %d", lastCommand);
         busy = false;
+    }
+
+    // the cost model is 1 cycle for the first actBytesPerCycle bytes, and 1 cycle for every actBytesPerCycle bytes after that
+    Cycles
+    IMC_DMA_Engine::actAccessCycles(uint64_t bytes) const
+    {
+        return Cycles(1 + (bytes + actBytesPerCycle - 1) / actBytesPerCycle);
     }
 
     void
