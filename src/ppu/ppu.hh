@@ -24,6 +24,9 @@ class PPU : public BasicPioDevice
   private:
     const unsigned lanes;
     const unsigned requantExtra;
+    const unsigned ropeExtra;
+    const std::vector<int16_t> ropeCos; // Q14, [pos][i]
+    const std::vector<int16_t> ropeSin;
 
     // --- Registers ---
     uint64_t mode = 0;
@@ -33,6 +36,7 @@ class PPU : public BasicPioDevice
     uint64_t jobsDone = 0;
     Addr sxSrc = 0;
     int64_t invSout = 0;
+    uint64_t posBase = 0;
 
     std::vector<int64_t> chanScale; // SW[c] of the weight tile in use
     IMC_DMA_Engine *imc = nullptr;
@@ -42,6 +46,7 @@ class PPU : public BasicPioDevice
     struct Job
     {
         uint64_t token = 0;
+        uint64_t pos = 0; // RoPE position
         Addr dst = 0;
         std::vector<int32_t> acc; // the token's int32 results
     };
@@ -56,7 +61,10 @@ class PPU : public BasicPioDevice
 
     void startJob(Job job);
     Cycles computeCycles() const;
-    Tick requant(); // MODE 0; returns when its input is ready
+    // The modes return the tick their input is ready (SX[t] read from the buffer)
+    Tick scale(std::vector<__int128> &v); // v[c] = acc[c] * s_x s_w[c] / s_out, Q20
+    Tick requant();                       // MODE 0
+    Tick rope();                          // MODE 1
 
     void computeDone();
     EventFunctionWrapper computeEvent;
