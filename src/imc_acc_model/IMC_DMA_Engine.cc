@@ -11,6 +11,7 @@
 #include "mem/packet_access.hh"
 #include "sim/system.hh"
 #include "debug/IMCAcc.hh"
+#include "ppu/ppu.hh"
 
 namespace gem5
 {
@@ -18,6 +19,7 @@ namespace gem5
     IMC_DMA_Engine::IMC_DMA_Engine(const Params &p)
         : DmaDevice(p),
           core(p.core),
+          ppu(p.ppu),
           pioAddr(p.pio_addr),
           pioDelay(p.pio_latency),
           srcAddr(0), dstAddr(0), weightAddr(0), transferSize(0),
@@ -46,6 +48,11 @@ namespace gem5
         // Allocate internal buffer (64KB)
         bufferSize = 65536;
         buffer = new uint8_t[bufferSize];
+
+        bankScales.resize(core->getNumWeightBanks());
+        // The PPU writes its outputs into this engine's activation buffer
+        if (ppu)
+            ppu->setImc(this);
     }
 
     IMC_DMA_Engine::ActStats::ActStats(statistics::Group *parent)
@@ -133,6 +140,13 @@ namespace gem5
         case 0x40:
             activeRows = (int)data;
             break;
+            // CMD 3 tokens
+        case 0x48:
+            nTokens = data;
+            break;
+        case 0x50:
+            srcStride = data;
+            break;
         case 0x68:
             actOffset = data;
             break;
@@ -154,6 +168,9 @@ namespace gem5
             break;
         case 0x98:
             wNoClear = (data != 0);
+            break;
+        case 0xA0:
+            wScaleBytes = data;
             break;
         case 0x20: // COMMAND REGISTER
             if (!busy)
@@ -185,17 +202,32 @@ namespace gem5
                         }
                         schedule(dmaReadEvent, clockEdge(Cycles(cycles)));
                     }
-                    else
+                    else // we are loading from DRAM
                     {
                         // The rows are written while the data arrives
+                        // The writeCycles() cost model already accounts for the data transfer time
                         wgtWriteEnd = clockEdge(Cycles(rowWrites));
-                        dmaPort.dmaAction(MemCmd::ReadReq, weightAddr, transferSize, &dmaReadEvent, buffer, 0);
+                        dmaPort.dmaAction(MemCmd::ReadReq, weightAddr, transferSize + wScaleBytes,
+                                          &dmaReadEvent, buffer, 0);
                     }
                 }
                 else if (data == 2)
                 {
                     // CMD 2: COMPUTE (Read from srcAddr)
                     dmaPort.dmaAction(MemCmd::ReadReq, srcAddr, transferSize, &dmaReadEvent, buffer, 0);
+                }
+                else if (data == 3)
+                {
+                    // CMD 3: SEND N TOKENS to the PPU. Token t: read from the activation
+                    // buffer, compute, hand the int32 results to the PPU, then the next token
+                    if (!ppu || nTokens == 0)
+                        panic("IMC_DMA_Engine: CMD 3 needs a PPU and N_TOKENS > 0");
+                    // ppu needs the channel scales for the weight tile in use
+                    // these are stored in the bankScales vector when the weights are loaded (CMD 1)
+                    if (!bankScales[bankID].empty())
+                        ppu->setChannelScales(bankScales[bankID]);
+                    curToken = 0;
+                    startToken();
                 }
                 else if (data == 4)
                 {
@@ -234,15 +266,18 @@ namespace gem5
             // Pass the bankID to the Core
             core->setWeights(dataVec, bankID, activeCols, wBits, wLayout, wRowStart,
                              wRowsPerMacro, macroRows, wNoClear);
+            // The tile's channel scales stay with its bank until CMD 3 hands them to the PPU
+            bankScales[bankID].assign(buffer + transferSize,
+                                      buffer + transferSize + (wSrcSel ? 0 : wScaleBytes));
             // Memory load: wait for the row writes if they end after the data
             if (curTick() < wgtWriteEnd)
                 schedule(wgtLoadEvent, wgtWriteEnd);
             else
                 busy = false;
         }
-        else if (lastCommand == 2)
+        else if (lastCommand == 2 || lastCommand == 3)
         {
-            // --- COMPUTE MODE ---
+            // --- COMPUTE MODE (CMD 3: token curToken) ---
             // Tell Core which bank to use for calculation
             core->setComputeBank(bankID);
 
@@ -286,10 +321,29 @@ namespace gem5
     }
 
     void
+    IMC_DMA_Engine::startToken()
+    {
+        // CMD 3, token curToken: local read from the activation buffer, no DMA
+        Addr src = srcAddr + curToken * srcStride;
+        schedule(dmaReadEvent, actRead(src, buffer, transferSize));
+    }
+
+    void
     IMC_DMA_Engine::computeDone()
     {
         // 1. Get the results from the Core
         const std::vector<int32_t> &results = core->getOutput();
+
+        // CMD 3: the results go straight to the PPU, then the next token
+        if (lastCommand == 3)
+        {
+            ppu->pushResults(results, curToken);
+            if (++curToken < nTokens)
+                startToken();
+            else
+                busy = false;
+            return;
+        }
 
         // 2. Copy results into the DMA buffer
         // Serialize the int32 results into the uint8 buffer.
@@ -342,6 +396,27 @@ namespace gem5
     IMC_DMA_Engine::actAccessCycles(uint64_t bytes) const
     {
         return Cycles(1 + (bytes + actBytesPerCycle - 1) / actBytesPerCycle);
+    }
+
+    // these two functions are used by the PPU to read and write 
+    // its outputs into this engine's activation buffer
+    Tick
+    IMC_DMA_Engine::actRead(Addr off, uint8_t *out, uint64_t bytes)
+    {
+        checkActRange(off, bytes);
+        // copy data from buffer to the output vector (ppu)
+        std::copy(actBuf.begin() + off, actBuf.begin() + off + bytes, out);
+        return clockEdge(actAccessCycles(bytes));
+    }
+
+    Tick
+    IMC_DMA_Engine::actWrite(Addr off, const uint8_t *data, uint64_t bytes)
+    {
+        checkActRange(off, bytes);
+        // copy data from the input vector (ppu) to the buffer
+        std::copy(data, data + bytes, actBuf.begin() + off);
+        markWritten(off, bytes);
+        return clockEdge(actAccessCycles(bytes));
     }
 
     void

@@ -1,0 +1,5 @@
+Import('*')
+
+SimObject('PPU.py', sim_objects=['PPU'])
+Source('ppu.cc')
+DebugFlag('PPU', 'Post-processing unit jobs')

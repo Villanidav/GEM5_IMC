@@ -74,6 +74,7 @@ namespace gem5
         int getDo() const { return Do_dim; }
         int getM() const { return M; }
         int getNumMacros() const { return numMacros; }
+        int getNumWeightBanks() const { return numWeightBanks; }
 
         // 1. Write Inputs (Standard broadcast)
         void setInputs(const std::vector<uint8_t> &in);

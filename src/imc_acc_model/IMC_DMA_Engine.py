@@ -8,6 +8,7 @@ class IMC_DMA_Engine(DmaDevice):
     cxx_class = 'gem5::IMC_DMA_Engine'
 
     core = Param.DigitalIMCCore("The internal IMC Core model")
+    ppu = Param.PPU(NULL, "PPU that receives the int32 results of CMD 3")
 
     #  buffer to avoid saving in dram values that will be used internally (filled / emptied by CMD 4 / CMD 5)
     act_buf_size = Param.MemorySize("144KiB", "Activation buffer size")

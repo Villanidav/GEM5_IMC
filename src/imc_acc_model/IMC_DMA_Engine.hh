@@ -9,11 +9,14 @@
 namespace gem5
 {
 
+    class PPU;
+
     class IMC_DMA_Engine : public DmaDevice
     {
     private:
         // --- Hardware Links ---
         DigitalIMCCore *core;
+        PPU *ppu; // receives the int32 results of CMD 3
 
         // --- Configuration Variables ---
         Addr pioAddr;
@@ -88,6 +91,17 @@ namespace gem5
             statistics::Scalar bytes;
         } transposeStats;
 
+        // --- CMD 3: run N tokens from the activation buffer through the PPU ---
+        uint64_t nTokens = 0;   // token t is read at srcAddr + t * srcStride
+        uint64_t srcStride = 0;
+        uint64_t curToken = 0;
+        void startToken();
+
+        // --- Per-channel scales of the tile in each bank (W_SCALE_BYTES after the weights),
+        //     handed to the PPU when CMD 3 starts on that bank ---
+        uint64_t wScaleBytes = 0;
+        std::vector<std::vector<uint8_t>> bankScales;
+
     public:
         // This typedef is required for the Params to work correctly
         typedef IMC_DMA_EngineParams Params;
@@ -100,6 +114,10 @@ namespace gem5
         Tick read(PacketPtr pkt) override;
         Tick write(PacketPtr pkt) override;
         AddrRangeList getAddrRanges() const override;
+
+        // --- Activation buffer access for the PPU: returns the tick the access ends ---
+        Tick actRead(Addr off, uint8_t *out, uint64_t bytes);
+        Tick actWrite(Addr off, const uint8_t *data, uint64_t bytes);
     };
 
 } // namespace gem5
