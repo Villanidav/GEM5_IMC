@@ -94,6 +94,10 @@ namespace gem5
         // --- CMD 3: run N tokens from the activation buffer through the PPU ---
         uint64_t nTokens = 0;   // token t is read at srcAddr + t * srcStride
         uint64_t srcStride = 0;
+        // Each token runs inPasses times, pass p places it at input row p * inOffStride
+        uint64_t inPasses = 1;
+        uint64_t inOffStride = 0;
+        uint64_t curInOff = 0;
         uint64_t curToken = 0;
         void startToken();
 

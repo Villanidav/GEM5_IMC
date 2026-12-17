@@ -147,6 +147,12 @@ namespace gem5
         case 0x50:
             srcStride = data;
             break;
+        case 0x58:
+            inPasses = data;
+            break;
+        case 0x60:
+            inOffStride = data;
+            break;
         case 0x68:
             actOffset = data;
             break;
@@ -220,8 +226,8 @@ namespace gem5
                 {
                     // CMD 3: SEND N TOKENS to the PPU. Token t: read from the activation
                     // buffer, compute, hand the int32 results to the PPU, then the next token
-                    if (!ppu || nTokens == 0)
-                        panic("IMC_DMA_Engine: CMD 3 needs a PPU and N_TOKENS > 0");
+                    if (!ppu || nTokens == 0 || inPasses == 0)
+                        panic("IMC_DMA_Engine: CMD 3 needs a PPU, N_TOKENS > 0 and IN_PASSES > 0");
                     // ppu needs the channel scales for the weight tile in use
                     // these are stored in the bankScales vector when the weights are loaded (CMD 1)
                     if (!bankScales[bankID].empty())
@@ -281,6 +287,9 @@ namespace gem5
             // Tell Core which bank to use for calculation
             core->setComputeBank(bankID);
 
+            // CMD 3: the token starts at input row curInOff, zeros before it
+            if (lastCommand == 3 && curInOff)
+                dataVec.insert(dataVec.begin(), curInOff, 0);
             core->setInputs(dataVec);
 
             // Set active dimensions for gating
@@ -323,8 +332,10 @@ namespace gem5
     void
     IMC_DMA_Engine::startToken()
     {
-        // CMD 3, token curToken: local read from the activation buffer, no DMA
-        Addr src = srcAddr + curToken * srcStride;
+        // CMD 3, run curToken: pass curToken % inPasses of token curToken / inPasses,
+        // local read from the activation buffer, no DMA
+        curInOff = (curToken % inPasses) * inOffStride;
+        Addr src = srcAddr + (curToken / inPasses) * srcStride;
         schedule(dmaReadEvent, actRead(src, buffer, transferSize));
     }
 
@@ -338,7 +349,7 @@ namespace gem5
         if (lastCommand == 3)
         {
             ppu->pushResults(results, curToken);
-            if (++curToken < nTokens)
+            if (++curToken < nTokens * inPasses)
                 startToken();
             else
                 busy = false;
