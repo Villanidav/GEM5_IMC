@@ -27,6 +27,7 @@ class PPU : public BasicPioDevice
     const unsigned requantExtra;
     const unsigned ropeExtra;
     const unsigned smExtra;
+    const unsigned recipLatency;
     const unsigned rowBufRows;           // MODE 2 row buffers of rowBufSlots INT32
     static constexpr uint64_t rowBufSlots = 256;
     const std::vector<int16_t> ropeCos; // Q14, [pos][i]
@@ -50,6 +51,8 @@ class PPU : public BasicPioDevice
     Addr sumDst = 0;
     uint64_t smTokens = 0;  // rows per head: row r is token r % smTokens of head r / smTokens
     std::array<int64_t, 16> cRow{}; // per head: s_q s_k / sqrt(d) in Q28
+    // MODE 3 (finish)
+    int64_t multAtt = 0;    // s_v / s_att in Q20
 
     std::vector<int64_t> chanScale; // SW[c] of the weight tile in use
     IMC_DMA_Engine *imc = nullptr;
@@ -86,6 +89,7 @@ class PPU : public BasicPioDevice
     Tick requant();                       // MODE 0
     Tick rope();                          // MODE 1
     Tick softmax();                       // MODE 2
+    Tick finish();                        // MODE 3
 
     void computeDone();
     EventFunctionWrapper computeEvent;
@@ -99,6 +103,7 @@ class PPU : public BasicPioDevice
         statistics::Scalar computeTicks;
         statistics::Scalar outputTicks;
         statistics::Scalar softmaxRows;
+        statistics::Scalar finishRows;
     } stats;
 
   public:

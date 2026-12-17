@@ -28,6 +28,22 @@ clamp8(__int128 v)
     return (uint8_t)(int8_t)(v > 127 ? 127 : (v < -128 ? -128 : v));
 }
 
+/**
+ * 1 / sum ~= y * 2^-(15 + e), y in Q15, sum > 0. sum = x * 2^e with x in [1, 2) (Q15); the
+ * seed y0 = 1 / x at the middle of x's 1/64 interval (a 64-entry ROM: 128 / (129 + 2i) in
+ * Q15), then one Newton step y = y0 (2 - x y0).
+ */
+int64_t
+recip(int64_t sum, int &e)
+{
+    e = 63 - __builtin_clzll((unsigned long long)sum);
+    int64_t x = e <= 15 ? sum << (15 - e) : sum >> (e - 15);
+    int64_t i = (x >> 9) & 63;
+    int64_t y0 = (((int64_t)1 << 22) + (129 + 2 * i) / 2) / (129 + 2 * i);
+    int64_t xy = (x * y0) >> 15;
+    return (y0 * (((int64_t)1 << 16) - xy)) >> 15;
+}
+
 } // anonymous namespace
 
 PPU::PPU(const Params &p)
@@ -36,6 +52,7 @@ PPU::PPU(const Params &p)
       requantExtra(p.requant_extra),
       ropeExtra(p.rope_extra),
       smExtra(p.sm_extra),
+      recipLatency(p.recip_latency),
       rowBufRows(p.row_buf_rows),
       ropeCos(p.rope_cos.begin(), p.rope_cos.end()),
       ropeSin(p.rope_sin.begin(), p.rope_sin.end()),
@@ -52,7 +69,8 @@ PPU::PPUStats::PPUStats(statistics::Group *parent)
       busyTicks(this, "busy_ticks", "Ticks from job start to output written, summed over jobs"),
       computeTicks(this, "compute_ticks", "Ticks from job start to compute done, summed over jobs"),
       outputTicks(this, "output_ticks", "Ticks writing the outputs into the activation buffer"),
-      softmaxRows(this, "softmax_rows", "MODE 2 score rows (P row + sum written)")
+      softmaxRows(this, "softmax_rows", "MODE 2 score rows (P row + sum written)"),
+      finishRows(this, "finish_rows", "MODE 3 output rows (P @ V divided by the row sum)")
 {
 }
 
@@ -90,6 +108,7 @@ PPU::write(PacketPtr pkt)
       case 0x58: smActBase = data; break;
       case 0x60: sumDst = data; break;
       case 0x68: smTokens = data; break;
+      case 0x70: multAtt = (int64_t)data; break;
       default:
         if (offset >= 0x100 && offset < 0x100 + 8 * cRow.size())
             cRow[(offset - 0x100) / 8] = (int64_t)data;
@@ -203,6 +222,7 @@ PPU::startJob(Job job)
       case 0: inputReady = requant(); break;
       case 1: inputReady = rope(); break;
       case 2: inputReady = softmax(); break;
+      case 3: inputReady = finish(); break;
       default: panic("%s: unknown MODE %d", name(), mode);
     }
     schedule(computeEvent, std::max(clockEdge(), inputReady) + cyclesToTicks(computeCycles()));
@@ -217,6 +237,7 @@ PPU::computeCycles() const
       case 1: return Cycles(sweep + ropeExtra);
       // the max of the last chunk, then exp + sum over the whole row
       case 2: return Cycles(sweep + (rowChunks * numElems + lanes - 1) / lanes + smExtra);
+      case 3: return Cycles(sweep + recipLatency);
       default: return Cycles(sweep + requantExtra);
     }
 }
@@ -311,6 +332,29 @@ PPU::softmax()
     return 0; // nothing to read
 }
 
+/**
+ * MODE 3: one row of P @ V divided by its softmax sum (MODE 2 wrote it to SUM_DST).
+ * 1 / sum ~= y * 2^-(15 + e) (recip), MULT_ATT = s_v / s_att in Q20; P's 1/127 cancels
+ * with the sum's:
+ *   y[j] = clamp((acc[j] * MULT_ATT * y + 2^(sh - 1)) >> sh),  sh = 20 + 15 + e
+ */
+Tick
+PPU::finish()
+{
+    uint8_t raw[4];
+    Tick ready = imc->actRead(sumDst + 4 * cur.token, raw, 4);
+    int64_t sum = le32(raw);
+    panic_if(sum <= 0, "%s: row %d has sum %d (run MODE 2 first)", name(), cur.token, sum);
+
+    int e = 0;
+    int64_t y = recip(sum, e);
+    int sh = 20 + 15 + e;
+    out.resize(numElems);
+    for (uint64_t j = 0; j < numElems; j++)
+        out[j] = clamp8(((__int128)cur.acc[j] * multAtt * y + ((__int128)1 << (sh - 1))) >> sh);
+    return ready;
+}
+
 void
 PPU::computeDone()
 {
@@ -323,6 +367,8 @@ PPU::computeDone()
         done = std::max(done, imc->actWrite(sumDst + 4 * cur.token, raw, 4));
         stats.softmaxRows++;
     }
+    if (mode == 3)
+        stats.finishRows++;
     schedule(writeEvent, done);
 }
 

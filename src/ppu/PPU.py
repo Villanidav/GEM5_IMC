@@ -7,7 +7,7 @@ class PPU(BasicPioDevice):
     the PPU turns them into int8 and writes them into the IMC's activation buffer.
 
     Registers (64-bit, offsets from pio_addr):
-      0x00 MODE        0 = requant, 1 = requant + RoPE, 2 = softmax
+      0x00 MODE        0 = requant, 1 = requant + RoPE, 2 = softmax, 3 = finish
       0x08 N           values per token
       0x10 DST         activation buffer offset of token 0's output
       0x18 OUT_STRIDE  token t's output goes to DST + t * OUT_STRIDE
@@ -25,6 +25,10 @@ class PPU(BasicPioDevice):
       0x60 SUM_DST     activation buffer offset of the row sums
       0x68 SM_TOKENS   rows per head (row r: token r % SM_TOKENS, head r / SM_TOKENS)
       0x100 C_ROW[16]  per head: s_q s_k / sqrt(d) in Q28
+
+    MODE 3: token r is a row of P @ V; it is divided by its sum (read from SUM_DST + 4 * r)
+    and written as N int8 to DST + r * OUT_STRIDE.
+      0x70 MULT_ATT    s_v / s_att in Q20
     """
 
     type = "PPU"
@@ -36,6 +40,7 @@ class PPU(BasicPioDevice):
     rope_extra = Param.Unsigned(4, "Extra cycles of MODE 1 (requant + RoPE)")
     # max tree (4) + subtract, multiply, LUT (3) + sum tree (4)
     sm_extra = Param.Unsigned(11, "Extra cycles of MODE 2 (softmax row)")
+    recip_latency = Param.Unsigned(4, "Extra cycles of MODE 3 (seed ROM + one Newton step)")
     # 2 x 256 INT32 = 2 KB: one row fills while the other is processed
     row_buf_rows = Param.Unsigned(2, "MODE 2 row buffers; when all are held, the IMC waits")
 
