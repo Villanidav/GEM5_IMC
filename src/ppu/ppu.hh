@@ -27,6 +27,8 @@ class PPU : public BasicPioDevice
     const unsigned requantExtra;
     const unsigned ropeExtra;
     const unsigned smExtra;
+    const unsigned rowBufRows;           // MODE 2 row buffers of rowBufSlots INT32
+    static constexpr uint64_t rowBufSlots = 256;
     const std::vector<int16_t> ropeCos; // Q14, [pos][i]
     const std::vector<int16_t> ropeSin;
     std::array<uint8_t, 256> expLut;    // 127 * exp(-i / 16)
@@ -65,6 +67,7 @@ class PPU : public BasicPioDevice
     Job cur;
     Job filling; // MODE 2: the score row whose chunks are arriving
     int64_t rowSum = 0;
+    uint64_t rowsHeld = 0; // row buffers in use, from a row's first chunk to its write
     bool busy = false;
     // the jobs that arrive while the PPU is busy
     // tests showed that we never queue more than 1
@@ -113,6 +116,8 @@ class PPU : public BasicPioDevice
 
     // CMD 3: token `token`'s int32 results (copied)
     void pushResults(const std::vector<int32_t> &results, uint64_t token);
+    // False while a new score row finds no free row buffer (the IMC must wait)
+    bool canAccept(uint64_t token) const;
 };
 
 } // namespace gem5

@@ -36,6 +36,7 @@ PPU::PPU(const Params &p)
       requantExtra(p.requant_extra),
       ropeExtra(p.rope_extra),
       smExtra(p.sm_extra),
+      rowBufRows(p.row_buf_rows),
       ropeCos(p.rope_cos.begin(), p.rope_cos.end()),
       ropeSin(p.rope_sin.begin(), p.rope_sin.end()),
       computeEvent([this] { computeDone(); }, name()),
@@ -140,6 +141,10 @@ PPU::pushChunk(const std::vector<int32_t> &results, uint64_t run)
              name());
     uint64_t row = run / rowChunks, k = run % rowChunks;
     if (k == 0) {
+        panic_if(rowChunks * numElems > rowBufSlots, "%s: ROW_CHUNKS x N = %d, a row buffer "
+                 "holds %d", name(), rowChunks * numElems, rowBufSlots);
+        panic_if(rowsHeld >= rowBufRows, "%s: row %d with no free row buffer", name(), row);
+        rowsHeld++;
         filling = Job();
         filling.token = row;
         filling.dst = dst + row * outStride;
@@ -153,6 +158,15 @@ PPU::pushChunk(const std::vector<int32_t> &results, uint64_t run)
     }
     if (k + 1 == rowChunks)
         enqueue(std::move(filling));
+}
+
+bool
+PPU::canAccept(uint64_t token) const
+{
+    // MODE 2: the first chunk of a row needs a free row buffer
+    if (mode != 2 || rowChunks == 0)
+        return true;
+    return token % rowChunks != 0 || rowsHeld < rowBufRows;
 }
 
 // Keys seen by a row: the prefix, plus (self) the action keys up to its own token
@@ -318,6 +332,10 @@ PPU::writeDone()
     stats.busyTicks += curTick() - startTick;
     stats.outputTicks += curTick() - outputStartTick;
     jobsDone++;
+    if (mode == 2) {
+        rowsHeld--;
+        imc->ppuReady();
+    }
 
     if (pending.empty()) {
         busy = false;

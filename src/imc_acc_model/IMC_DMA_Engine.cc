@@ -43,7 +43,10 @@ namespace gem5
           transposeFillCycles(p.transpose_fill_cycles),
           wgtLoadEvent([this]
                        { busy = false; }, name()),
-          transposeStats(this)
+          transposeStats(this),
+          ppuRetryEvent([this]
+                        { computeDone(); }, name()),
+          ppuStallStats(this)
     {
         // Allocate internal buffer (64KB)
         bufferSize = 65536;
@@ -69,6 +72,12 @@ namespace gem5
         : statistics::Group(parent, "transpose"),
           tiles(this, "tiles", "Weight tiles loaded through the transpose buffer"),
           bytes(this, "bytes", "Bytes loaded through the transpose buffer")
+    {
+    }
+
+    IMC_DMA_Engine::PpuStallStats::PpuStallStats(statistics::Group *parent)
+        : statistics::Group(parent, "ppu_stall"),
+          stallTicks(this, "stall_ticks", "Ticks the IMC waited for a free PPU row buffer")
     {
     }
 
@@ -340,6 +349,14 @@ namespace gem5
     }
 
     void
+    IMC_DMA_Engine::ppuReady()
+    {
+        // Retry at the next clock edge, not from inside the PPU's event
+        if (ppuStalled && !ppuRetryEvent.scheduled())
+            schedule(ppuRetryEvent, clockEdge());
+    }
+
+    void
     IMC_DMA_Engine::computeDone()
     {
         // 1. Get the results from the Core
@@ -348,6 +365,21 @@ namespace gem5
         // CMD 3: the results go straight to the PPU, then the next token
         if (lastCommand == 3)
         {
+            // No free PPU row buffer: keep the results and retry on ppuReady()
+            if (!ppu->canAccept(curToken))
+            {
+                if (!ppuStalled)
+                {
+                    ppuStalled = true;
+                    ppuStallStart = curTick();
+                }
+                return;
+            }
+            if (ppuStalled)
+            {
+                ppuStalled = false;
+                ppuStallStats.stallTicks += curTick() - ppuStallStart;
+            }
             ppu->pushResults(results, curToken);
             if (++curToken < nTokens * inPasses)
                 startToken();

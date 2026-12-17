@@ -101,6 +101,17 @@ namespace gem5
         uint64_t curToken = 0;
         void startToken();
 
+        // The IMC waits, holding its results, while the PPU has no free row buffer
+        bool ppuStalled = false;
+        Tick ppuStallStart = 0;
+        EventFunctionWrapper ppuRetryEvent;
+
+        struct PpuStallStats : public statistics::Group
+        {
+            PpuStallStats(statistics::Group *parent);
+            statistics::Scalar stallTicks;
+        } ppuStallStats;
+
         // --- Per-channel scales of the tile in each bank (W_SCALE_BYTES after the weights),
         //     handed to the PPU when CMD 3 starts on that bank ---
         uint64_t wScaleBytes = 0;
@@ -122,6 +133,9 @@ namespace gem5
         // --- Activation buffer access for the PPU: returns the tick the access ends ---
         Tick actRead(Addr off, uint8_t *out, uint64_t bytes);
         Tick actWrite(Addr off, const uint8_t *data, uint64_t bytes);
+
+        // The PPU freed a row buffer: a stalled CMD 3 can go on
+        void ppuReady();
     };
 
 } // namespace gem5

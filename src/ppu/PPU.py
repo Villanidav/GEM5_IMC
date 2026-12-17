@@ -36,6 +36,8 @@ class PPU(BasicPioDevice):
     rope_extra = Param.Unsigned(4, "Extra cycles of MODE 1 (requant + RoPE)")
     # max tree (4) + subtract, multiply, LUT (3) + sum tree (4)
     sm_extra = Param.Unsigned(11, "Extra cycles of MODE 2 (softmax row)")
+    # 2 x 256 INT32 = 2 KB: one row fills while the other is processed
+    row_buf_rows = Param.Unsigned(2, "MODE 2 row buffers; when all are held, the IMC waits")
 
     # RoPE tables (generated offline): int16 Q14, one row of N / 2 values per position
     rope_cos = VectorParam.Int([], "RoPE cos table, [pos][i] flattened")
