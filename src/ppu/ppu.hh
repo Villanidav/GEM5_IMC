@@ -1,6 +1,7 @@
 #ifndef __PPU_PPU_HH__
 #define __PPU_PPU_HH__
 
+#include <array>
 #include <deque>
 #include <vector>
 
@@ -15,8 +16,8 @@ class IMC_DMA_Engine;
 
 /**
  * Post-processing unit: turns the int32 results of each IMC token into int8 and writes them
- * into the IMC's activation buffer. One job per token, in order; a job that arrives while the
- * PPU is busy waits in a queue. The arithmetic is exact (the same integer steps as the Python
+ * into the IMC's activation buffer. One job per token (MODE 2: per score row), in order; a job
+ * that arrives while the PPU is busy waits in a queue. The arithmetic is exact (the same integer steps as the Python
  * golden), the timing is a formula per mode.
  */
 class PPU : public BasicPioDevice
@@ -25,8 +26,10 @@ class PPU : public BasicPioDevice
     const unsigned lanes;
     const unsigned requantExtra;
     const unsigned ropeExtra;
+    const unsigned smExtra;
     const std::vector<int16_t> ropeCos; // Q14, [pos][i]
     const std::vector<int16_t> ropeSin;
+    std::array<uint8_t, 256> expLut;    // 127 * exp(-i / 16)
 
     // --- Registers ---
     uint64_t mode = 0;
@@ -37,6 +40,14 @@ class PPU : public BasicPioDevice
     Addr sxSrc = 0;
     int64_t invSout = 0;
     uint64_t posBase = 0;
+    // MODE 2 (softmax)
+    uint64_t rowChunks = 0; // IMC runs per score row
+    uint64_t smMask = 0;    // 0 = self (prefix + action keys up to t), 1 = cross (prefix)
+    uint64_t smPrefix = 0;
+    uint64_t smActBase = 0; // slot of the first action key
+    Addr sumDst = 0;
+    uint64_t smTokens = 0;  // rows per head: row r is token r % smTokens of head r / smTokens
+    std::array<int64_t, 16> cRow{}; // per head: s_q s_k / sqrt(d) in Q28
 
     std::vector<int64_t> chanScale; // SW[c] of the weight tile in use
     IMC_DMA_Engine *imc = nullptr;
@@ -49,8 +60,11 @@ class PPU : public BasicPioDevice
         uint64_t pos = 0; // RoPE position
         Addr dst = 0;
         std::vector<int32_t> acc; // the token's int32 results
+        int32_t max = INT32_MIN;  // MODE 2: max over the valid keys
     };
     Job cur;
+    Job filling; // MODE 2: the score row whose chunks are arriving
+    int64_t rowSum = 0;
     bool busy = false;
     // the jobs that arrive while the PPU is busy
     // tests showed that we never queue more than 1
@@ -59,12 +73,16 @@ class PPU : public BasicPioDevice
     Tick startTick = 0;
     Tick outputStartTick = 0;
 
+    void enqueue(Job job);
     void startJob(Job job);
+    void pushChunk(const std::vector<int32_t> &results, uint64_t run);
+    bool valid(uint64_t row, uint64_t slot) const;
     Cycles computeCycles() const;
     // The modes return the tick their input is ready (SX[t] read from the buffer)
     Tick scale(std::vector<__int128> &v); // v[c] = acc[c] * s_x s_w[c] / s_out, Q20
     Tick requant();                       // MODE 0
     Tick rope();                          // MODE 1
+    Tick softmax();                       // MODE 2
 
     void computeDone();
     EventFunctionWrapper computeEvent;
@@ -77,6 +95,7 @@ class PPU : public BasicPioDevice
         statistics::Scalar busyTicks;
         statistics::Scalar computeTicks;
         statistics::Scalar outputTicks;
+        statistics::Scalar softmaxRows;
     } stats;
 
   public:

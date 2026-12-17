@@ -1,6 +1,7 @@
 #include "ppu/ppu.hh"
 
 #include <algorithm>
+#include <cmath>
 
 #include "base/trace.hh"
 #include "debug/PPU.hh"
@@ -34,19 +35,23 @@ PPU::PPU(const Params &p)
       lanes(p.lanes),
       requantExtra(p.requant_extra),
       ropeExtra(p.rope_extra),
+      smExtra(p.sm_extra),
       ropeCos(p.rope_cos.begin(), p.rope_cos.end()),
       ropeSin(p.rope_sin.begin(), p.rope_sin.end()),
       computeEvent([this] { computeDone(); }, name()),
       writeEvent([this] { writeDone(); }, name()),
       stats(this)
 {
+    for (int i = 0; i < 256; i++)
+        expLut[i] = (uint8_t)std::floor(127.0 * std::exp(-i / 16.0) + 0.5);
 }
 
 PPU::PPUStats::PPUStats(statistics::Group *parent)
     : statistics::Group(parent),
       busyTicks(this, "busy_ticks", "Ticks from job start to output written, summed over jobs"),
       computeTicks(this, "compute_ticks", "Ticks from job start to compute done, summed over jobs"),
-      outputTicks(this, "output_ticks", "Ticks writing the outputs into the activation buffer")
+      outputTicks(this, "output_ticks", "Ticks writing the outputs into the activation buffer"),
+      softmaxRows(this, "softmax_rows", "MODE 2 score rows (P row + sum written)")
 {
 }
 
@@ -78,6 +83,15 @@ PPU::write(PacketPtr pkt)
       case 0x28: sxSrc = data; break;
       case 0x30: invSout = (int64_t)data; break;
       case 0x38: posBase = data; break;
+      case 0x40: rowChunks = data; break;
+      case 0x48: smMask = data; break;
+      case 0x50: smPrefix = data; break;
+      case 0x58: smActBase = data; break;
+      case 0x60: sumDst = data; break;
+      case 0x68: smTokens = data; break;
+      default:
+        if (offset >= 0x100 && offset < 0x100 + 8 * cRow.size())
+            cRow[(offset - 0x100) / 8] = (int64_t)data;
     }
 
     pkt->makeAtomicResponse();
@@ -102,13 +116,58 @@ PPU::pushResults(const std::vector<int32_t> &results, uint64_t token)
 {
     panic_if(results.size() < numElems, "%s: %d results, N = %d", name(), results.size(),
              numElems);
+    if (mode == 2) {
+        pushChunk(results, token);
+        return;
+    }
     Job job;
     job.token = token;
     job.pos = posBase + token;
     job.dst = dst + token * outStride; // fixed now: the CPU may set DST for the next CMD 3
     // copy the first N results into the job's accumulator
     job.acc.assign(results.begin(), results.begin() + numElems);
+    enqueue(std::move(job));
+}
 
+/**
+ * MODE 2: IMC run `run` is chunk run % ROW_CHUNKS of score row run / ROW_CHUNKS. The chunks
+ * fill the row in order and the max is taken as they arrive; the full row becomes a job.
+ */
+void
+PPU::pushChunk(const std::vector<int32_t> &results, uint64_t run)
+{
+    panic_if(rowChunks == 0 || smTokens == 0, "%s: MODE 2 needs ROW_CHUNKS and SM_TOKENS",
+             name());
+    uint64_t row = run / rowChunks, k = run % rowChunks;
+    if (k == 0) {
+        filling = Job();
+        filling.token = row;
+        filling.dst = dst + row * outStride;
+        filling.acc.resize(rowChunks * numElems);
+    }
+    for (uint64_t i = 0; i < numElems; i++) {
+        uint64_t s = k * numElems + i;
+        filling.acc[s] = results[i];
+        if (valid(row, s))
+            filling.max = std::max(filling.max, results[i]);
+    }
+    if (k + 1 == rowChunks)
+        enqueue(std::move(filling));
+}
+
+// Keys seen by a row: the prefix, plus (self) the action keys up to its own token
+bool
+PPU::valid(uint64_t row, uint64_t slot) const
+{
+    if (slot < smPrefix)
+        return true;
+    uint64_t t = row % smTokens;
+    return smMask == 0 && slot >= smActBase && slot <= smActBase + t;
+}
+
+void
+PPU::enqueue(Job job)
+{
     if (busy)
         pending.push_back(std::move(job));
     else
@@ -129,6 +188,7 @@ PPU::startJob(Job job)
     switch (mode) {
       case 0: inputReady = requant(); break;
       case 1: inputReady = rope(); break;
+      case 2: inputReady = softmax(); break;
       default: panic("%s: unknown MODE %d", name(), mode);
     }
     schedule(computeEvent, std::max(clockEdge(), inputReady) + cyclesToTicks(computeCycles()));
@@ -141,6 +201,8 @@ PPU::computeCycles() const
     uint64_t sweep = (numElems + lanes - 1) / lanes; // one pass over the N values
     switch (mode) {
       case 1: return Cycles(sweep + ropeExtra);
+      // the max of the last chunk, then exp + sum over the whole row
+      case 2: return Cycles(sweep + (rowChunks * numElems + lanes - 1) / lanes + smExtra);
       default: return Cycles(sweep + requantExtra);
     }
 }
@@ -210,12 +272,44 @@ PPU::rope()
     return ready;
 }
 
+/**
+ * MODE 2: softmax numerators of one score row, over its valid keys (the others are 0):
+ *   d = min(((max - S) * C_ROW[head] * 16) >> 28, 255)
+ *   P = exp_lut[d]  (0..127),  sum = sum of P
+ * The division by the sum is left to the P @ V output.
+ */
+Tick
+PPU::softmax()
+{
+    uint64_t head = cur.token / smTokens;
+    panic_if(head >= cRow.size(), "%s: row %d needs C_ROW[%d]", name(), cur.token, head);
+    __int128 c = cRow[head];
+
+    out.assign(cur.acc.size(), 0);
+    rowSum = 0;
+    for (uint64_t s = 0; s < cur.acc.size(); s++) {
+        if (!valid(cur.token, s))
+            continue;
+        __int128 d = ((cur.max - (__int128)cur.acc[s]) * c * 16) >> 28;
+        out[s] = expLut[std::min<__int128>(d, 255)];
+        rowSum += out[s];
+    }
+    return 0; // nothing to read
+}
+
 void
 PPU::computeDone()
 {
     outputStartTick = curTick();
     stats.computeTicks += curTick() - startTick;
-    schedule(writeEvent, imc->actWrite(cur.dst, out.data(), out.size()));
+    Tick done = imc->actWrite(cur.dst, out.data(), out.size());
+    if (mode == 2) {
+        uint8_t raw[4] = {(uint8_t)rowSum, (uint8_t)(rowSum >> 8), (uint8_t)(rowSum >> 16),
+                          (uint8_t)(rowSum >> 24)};
+        done = std::max(done, imc->actWrite(sumDst + 4 * cur.token, raw, 4));
+        stats.softmaxRows++;
+    }
+    schedule(writeEvent, done);
 }
 
 void

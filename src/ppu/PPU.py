@@ -7,14 +7,24 @@ class PPU(BasicPioDevice):
     the PPU turns them into int8 and writes them into the IMC's activation buffer.
 
     Registers (64-bit, offsets from pio_addr):
-      0x00 MODE        0 = requant, 1 = requant + RoPE
+      0x00 MODE        0 = requant, 1 = requant + RoPE, 2 = softmax
       0x08 N           values per token
       0x10 DST         activation buffer offset of token 0's output
       0x18 OUT_STRIDE  token t's output goes to DST + t * OUT_STRIDE
-      0x20 JOBS_DONE   tokens finished (read); a write resets it, before each CMD 3
+      0x20 JOBS_DONE   tokens (MODE 2: rows) finished (read); a write resets it
       0x28 SX_SRC      activation buffer offset of the per-token scales SX[t] (INT32, Q24)
       0x30 INV_SOUT    round(2^16 / s_out)
       0x38 POS_BASE    RoPE position of token 0 (token t: POS_BASE + t)
+
+    MODE 2: ROW_CHUNKS IMC runs make one score row of ROW_CHUNKS * N slots. The P row
+    (uint8 0..127) goes to DST + r * OUT_STRIDE, its INT32 sum to SUM_DST + 4 * r.
+      0x40 ROW_CHUNKS  IMC runs per row
+      0x48 SM_MASK     0 = self (prefix + action keys up to the row's token), 1 = cross
+      0x50 SM_PREFIX   prefix keys (slots 0 .. SM_PREFIX - 1)
+      0x58 SM_ACT_BASE slot of the first action key
+      0x60 SUM_DST     activation buffer offset of the row sums
+      0x68 SM_TOKENS   rows per head (row r: token r % SM_TOKENS, head r / SM_TOKENS)
+      0x100 C_ROW[16]  per head: s_q s_k / sqrt(d) in Q28
     """
 
     type = "PPU"
@@ -24,6 +34,8 @@ class PPU(BasicPioDevice):
     lanes = Param.Unsigned(16, "Values processed per PPU cycle")
     requant_extra = Param.Unsigned(0, "Extra cycles of MODE 0 (requant)")
     rope_extra = Param.Unsigned(4, "Extra cycles of MODE 1 (requant + RoPE)")
+    # max tree (4) + subtract, multiply, LUT (3) + sum tree (4)
+    sm_extra = Param.Unsigned(11, "Extra cycles of MODE 2 (softmax row)")
 
     # RoPE tables (generated offline): int16 Q14, one row of N / 2 values per position
     rope_cos = VectorParam.Int([], "RoPE cos table, [pos][i] flattened")
