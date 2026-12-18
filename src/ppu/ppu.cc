@@ -109,6 +109,7 @@ PPU::write(PacketPtr pkt)
       case 0x60: sumDst = data; break;
       case 0x68: smTokens = data; break;
       case 0x70: multAtt = (int64_t)data; break;
+      case 0x78: headStride = data; break;
       default:
         if (offset >= 0x100 && offset < 0x100 + 8 * cRow.size())
             cRow[(offset - 0x100) / 8] = (int64_t)data;
@@ -143,10 +144,21 @@ PPU::pushResults(const std::vector<int32_t> &results, uint64_t token)
     Job job;
     job.token = token;
     job.pos = posBase + token;
-    job.dst = dst + token * outStride; // fixed now: the CPU may set DST for the next CMD 3
+    job.dst = outAddr(token);
     // copy the first N results into the job's accumulator
     job.acc.assign(results.begin(), results.begin() + numElems);
     enqueue(std::move(job));
+}
+
+// Row r's output: DST + r * OUT_STRIDE, or with HEAD_STRIDE, token r % SM_TOKENS of head
+// r / SM_TOKENS at DST + token * OUT_STRIDE + head * HEAD_STRIDE
+Addr
+PPU::outAddr(uint64_t row) const
+{
+    if (headStride == 0)
+        return dst + row * outStride;
+    panic_if(smTokens == 0, "%s: HEAD_STRIDE needs SM_TOKENS", name());
+    return dst + (row % smTokens) * outStride + (row / smTokens) * headStride;
 }
 
 /**
@@ -166,7 +178,7 @@ PPU::pushChunk(const std::vector<int32_t> &results, uint64_t run)
         rowsHeld++;
         filling = Job();
         filling.token = row;
-        filling.dst = dst + row * outStride;
+        filling.dst = outAddr(row);
         filling.acc.resize(rowChunks * numElems);
     }
     for (uint64_t i = 0; i < numElems; i++) {

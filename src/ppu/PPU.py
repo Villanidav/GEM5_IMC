@@ -29,6 +29,10 @@ class PPU(BasicPioDevice):
     MODE 3: token r is a row of P @ V; it is divided by its sum (read from SUM_DST + 4 * r)
     and written as N int8 to DST + r * OUT_STRIDE.
       0x70 MULT_ATT    s_v / s_att in Q20
+
+    Any mode:
+      0x78 HEAD_STRIDE 0 = row r at DST + r * OUT_STRIDE; else token t = r % SM_TOKENS of
+                       head h = r / SM_TOKENS at DST + t * OUT_STRIDE + h * HEAD_STRIDE
     """
 
     type = "PPU"

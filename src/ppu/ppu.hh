@@ -39,6 +39,7 @@ class PPU : public BasicPioDevice
     uint64_t numElems = 0;  // values x token
     Addr dst = 0;
     uint64_t outStride = 0;
+    uint64_t headStride = 0; // 0 = row r at DST + r * outStride
     uint64_t jobsDone = 0;
     Addr sxSrc = 0;
     int64_t invSout = 0;
@@ -79,6 +80,7 @@ class PPU : public BasicPioDevice
     Tick startTick = 0;
     Tick outputStartTick = 0;
 
+    Addr outAddr(uint64_t row) const;
     void enqueue(Job job);
     void startJob(Job job);
     void pushChunk(const std::vector<int32_t> &results, uint64_t run);
